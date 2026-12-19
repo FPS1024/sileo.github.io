@@ -17,10 +17,6 @@
       "asset": "*.deb"
     },
     {
-      "repo": "FPS1024/codex",
-      "asset": "*.deb"
-    },
-    {
       "repo": "FPS1024/Zola",
       "asset": "*.deb"
     },
