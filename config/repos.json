@@ -33,6 +33,10 @@
       "exclude_assets": [
         "*_iphoneos-arm64e.deb"
       ]
+    },
+    {
+      "repo": "FPS1024/TopCenters",
+      "asset": "*.deb"
     }
   ]
 }
