@@ -42,6 +42,44 @@ class BuildError(RuntimeError):
     pass
 
 
+class ApiError(BuildError):
+    """A GitHub API call that did not return a usable response."""
+
+    def __init__(
+        self,
+        path: str,
+        status: int | None,
+        body: str = "",
+        detail: str = "",
+    ) -> None:
+        self.path = path
+        self.status = status
+        self.body = body
+        message = detail or f"HTTP {status}"
+        if body:
+            message = f"{message} {body.strip()[:300]}"
+        super().__init__(f"GitHub API request failed for {path}: {message}")
+
+
+class RepoUnavailable(BuildError):
+    """A configured repository that no longer exists or is not reachable."""
+
+
+class AssetUnavailable(BuildError):
+    """A release asset URL that returns 404/410, e.g. a deleted release."""
+
+    def __init__(self, url: str, status: int | None) -> None:
+        self.url = url
+        self.status = status
+        super().__init__(f"asset not downloadable (HTTP {status}): {url}")
+
+
+# Statuses that mean "this repository cannot be read", as opposed to a
+# transient failure or a rate limit that should abort the build.
+UNAVAILABLE_STATUSES = frozenset({403, 404, 410, 451})
+MISSING_STATUSES = frozenset({404, 410, 451})
+
+
 def log(message: str) -> None:
     print(message, flush=True)
 
@@ -78,7 +116,6 @@ def run_curl(args: list[str], timeout: int = 300) -> subprocess.CompletedProcess
 
 def api_get(path: str) -> object:
     args = [
-        "-f",
         "-H",
         "Accept: application/vnd.github+json",
         "-H",
@@ -87,16 +124,41 @@ def api_get(path: str) -> object:
     token = github_token()
     if token:
         args += ["-H", f"Authorization: Bearer {token}"]
-    args.append(API + path)
 
-    result = run_curl(args, timeout=120)
-    if result.returncode != 0:
-        detail = result.stderr.decode("utf-8", "replace").strip()
-        raise BuildError(f"GitHub API request failed for {path}: {detail[:400]}")
+    with tempfile.NamedTemporaryFile(delete=False) as handle:
+        temp_path = Path(handle.name)
+    args += ["-o", str(temp_path), "-w", "%{http_code}", API + path]
+
     try:
-        return json.loads(result.stdout)
+        result = run_curl(args, timeout=120)
+        status_text = result.stdout.decode("ascii", "replace").strip()
+        status = int(status_text) if status_text.isdigit() else None
+        body = temp_path.read_bytes().decode("utf-8", "replace")
+        detail = result.stderr.decode("utf-8", "replace").strip()
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+    if result.returncode != 0 or status is None:
+        raise ApiError(path, status, body, detail)
+    if status >= 400:
+        raise ApiError(path, status, body)
+    try:
+        return json.loads(body)
     except json.JSONDecodeError as exc:
         raise BuildError(f"GitHub API returned invalid JSON for {path}") from exc
+
+
+def repository_is_unavailable(error: ApiError) -> bool:
+    """True when the API says the repository itself is gone or unreadable.
+
+    Rate limiting also answers 403, and must not be treated as "repository
+    unavailable" - otherwise packages would silently vanish from the index.
+    """
+    if error.status not in UNAVAILABLE_STATUSES:
+        return False
+    if "rate limit" in error.body.lower():
+        return False
+    return True
 
 
 def curl_range(url: str, start: int, end: int) -> bytes | None:
@@ -131,15 +193,22 @@ def curl_range(url: str, start: int, end: int) -> bytes | None:
 
 def curl_download(url: str, destination: Path) -> tuple[int, str]:
     args = [
-        "-f",
         "-o",
         str(destination),
+        "-w",
+        "%{http_code}",
         url,
     ]
     result = run_curl(args, timeout=900)
-    if result.returncode != 0:
+    status_text = result.stdout.decode("ascii", "replace").strip()
+    status = int(status_text) if status_text.isdigit() else None
+    if status in MISSING_STATUSES:
+        raise AssetUnavailable(url, status)
+    if result.returncode != 0 or status is None or status >= 400:
         detail = result.stderr.decode("utf-8", "replace").strip()
-        raise BuildError(f"download failed for {url}: {detail[:400]}")
+        raise BuildError(
+            f"download failed for {url}: HTTP {status} {detail[:400]}".strip()
+        )
 
     digest = hashlib.sha256()
     size = 0
@@ -454,7 +523,15 @@ def packages_from_repo(
     limit = int(config.get("release_scan_limit", 8))
     limit = max(1, min(limit, 100))
 
-    releases = api_get(f"/repos/{repo}/releases?per_page={limit}")
+    try:
+        releases = api_get(f"/repos/{repo}/releases?per_page={limit}")
+    except ApiError as error:
+        if not repository_is_unavailable(error):
+            raise
+        raise RepoUnavailable(
+            f"{repo}: GitHub API returned HTTP {error.status}; "
+            "the repository may have been deleted, renamed, or made private"
+        ) from error
     if not isinstance(releases, list):
         raise BuildError(f"{repo}: unexpected GitHub API response")
 
@@ -495,16 +572,29 @@ def packages_from_repo(
             continue
 
         found: list[dict[str, object]] = []
+        unusable = False
         for asset in assets:
-            package = resolve_asset(
-                asset,
-                release,
-                repo,
-                config,
-                target_architectures,
-            )
+            try:
+                package = resolve_asset(
+                    asset,
+                    release,
+                    repo,
+                    config,
+                    target_architectures,
+                )
+            except AssetUnavailable as error:
+                log(f"{repo}: {error}; release unusable")
+                unusable = True
+                break
             if package is not None:
                 found.append(package)
+
+        if unusable:
+            log(
+                f"{repo}: release {release.get('tag_name')} has undownloadable "
+                "assets, checking older releases"
+            )
+            continue
 
         if found:
             log(
@@ -956,8 +1046,22 @@ def main() -> int:
         )
 
     packages: list[dict[str, object]] = []
+    skipped: list[str] = []
     for repo_config in config["repositories"]:
-        packages.extend(packages_from_repo(repo_config, config))
+        try:
+            packages.extend(packages_from_repo(repo_config, config))
+        except RepoUnavailable as error:
+            skipped.append(str(repo_config["repo"]))
+            warning = f"warning: {error}; skipping this repository"
+            log(warning)
+            if os.environ.get("GITHUB_ACTIONS"):
+                log(f"::warning title=Repository skipped::{error}")
+
+    if skipped:
+        log(
+            f"warning: skipped {len(skipped)} unavailable repository(ies): "
+            + ", ".join(skipped)
+        )
 
     packages = deduplicate(packages)
     if not packages:
