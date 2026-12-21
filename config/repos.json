@@ -17,10 +17,6 @@
       "asset": "*.deb"
     },
     {
-      "repo": "FPS1024/Zola",
-      "asset": "*.deb"
-    },
-    {
       "repo": "owngoal-dev/claude",
       "asset": "*.deb",
       "exclude_assets": [
